@@ -32,12 +32,29 @@ document.addEventListener(
     if (!enabled || !e.isTrusted || e.button !== 0) return;
     if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
 
-    const link = e.target instanceof Element ? e.target.closest("a[href]") : null;
+    // composedPath: the real target, also for links inside a shadow DOM.
+    const target = (e.composedPath && e.composedPath()[0]) || e.target;
+    const link = target instanceof Element ? target.closest("a[href], area[href]") : null;
     if (!link || !isTorrentLink(link.href)) return;
 
+    // After an update or reload of the extension this script is cut off from
+    // it; let the click through instead of swallowing it.
+    if (!chrome.runtime?.id) return;
+
+    const href = link.href;
     e.preventDefault();
     e.stopPropagation();
-    chrome.runtime.sendMessage({ type: "add", url: link.href }).catch(() => {});
+    try {
+      chrome.runtime.sendMessage({ type: "add", url: href }).then(
+        (result) => {
+          // An ordinary page whose address ends in .torrent: open it after all.
+          if (result && result.notTorrent) location.assign(href);
+        },
+        () => {}
+      );
+    } catch {
+      location.assign(href); // the extension is gone; behave like a normal link
+    }
   },
   true
 );
@@ -54,20 +71,33 @@ function toBase64(buffer) {
   return btoa(binary);
 }
 
+const FETCH_TIMEOUT = 25000; // ms
+const MAX_TORRENT_BYTES = 32 * 1024 * 1024;
+
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((resolve, reject) => setTimeout(() => reject(new Error("timed out")), ms)),
+  ]);
+}
+
+async function download(url) {
+  const res = await fetch(url, { credentials: "include" });
+  if (!res.ok) return { ok: false, status: res.status };
+  if (Number(res.headers.get("content-length")) > MAX_TORRENT_BYTES) {
+    return { ok: false, error: "too large" };
+  }
+  return {
+    ok: true,
+    data: toBase64(await res.arrayBuffer()),
+    disposition: res.headers.get("content-disposition"),
+  };
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type !== "fetch" || typeof msg.url !== "string") return;
-  (async () => {
-    try {
-      const res = await fetch(msg.url, { credentials: "include" });
-      if (!res.ok) return { ok: false, status: res.status };
-      return {
-        ok: true,
-        data: toBase64(await res.arrayBuffer()),
-        disposition: res.headers.get("content-disposition"),
-      };
-    } catch (e) {
-      return { ok: false, error: String(e) };
-    }
-  })().then(sendResponse);
+  withTimeout(download(msg.url), FETCH_TIMEOUT)
+    .catch((e) => ({ ok: false, error: String(e) }))
+    .then(sendResponse);
   return true; // the answer is sent asynchronously
 });

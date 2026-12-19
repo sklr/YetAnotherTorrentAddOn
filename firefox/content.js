@@ -32,12 +32,25 @@ document.addEventListener(
     if (!enabled || !e.isTrusted || e.button !== 0) return;
     if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
 
-    const link = e.target instanceof Element ? e.target.closest("a[href]") : null;
+    // composedPath: the real target, also for links inside a shadow DOM.
+    const target = (e.composedPath && e.composedPath()[0]) || e.target;
+    const link = target instanceof Element ? target.closest("a[href], area[href]") : null;
     if (!link || !isTorrentLink(link.href)) return;
 
+    const href = link.href;
     e.preventDefault();
     e.stopPropagation();
-    browser.runtime.sendMessage({ type: "add", url: link.href });
+    try {
+      browser.runtime.sendMessage({ type: "add", url: href }).then(
+        (result) => {
+          // An ordinary page whose address ends in .torrent: open it after all.
+          if (result && result.notTorrent) location.assign(href);
+        },
+        () => {}
+      );
+    } catch {
+      location.assign(href); // the extension is gone; behave like a normal link
+    }
   },
   true
 );
@@ -45,6 +58,30 @@ document.addEventListener(
 // The background page asks us to download torrent files, because a request
 // made from the page carries the site's cookies and Referer and so passes
 // logins and anti-bot checks.
+const FETCH_TIMEOUT = 25000; // ms
+const MAX_TORRENT_BYTES = 32 * 1024 * 1024;
+
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((resolve, reject) => setTimeout(() => reject(new Error("timed out")), ms)),
+  ]);
+}
+
+async function download(url) {
+  const res = await pageFetch(url);
+  if (!res.ok) return { ok: false, status: res.status };
+  if (Number(res.headers.get("content-length")) > MAX_TORRENT_BYTES) {
+    return { ok: false, error: "too large" };
+  }
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  return {
+    ok: true,
+    data: Uint8Array.from(bytes).buffer, // copy into this script's own realm
+    disposition: res.headers.get("content-disposition"),
+  };
+}
+
 async function pageFetch(url) {
   const init = { credentials: "include" };
   // content.fetch behaves exactly like the page's own fetch; fall back to the
@@ -62,18 +99,8 @@ async function pageFetch(url) {
 
 browser.runtime.onMessage.addListener((msg) => {
   if (msg?.type !== "fetch" || typeof msg.url !== "string") return;
-  return (async () => {
-    try {
-      const res = await pageFetch(msg.url);
-      if (!res.ok) return { ok: false, status: res.status };
-      const bytes = new Uint8Array(await res.arrayBuffer());
-      return {
-        ok: true,
-        data: Uint8Array.from(bytes).buffer, // copy into this script's own realm
-        disposition: res.headers.get("content-disposition"),
-      };
-    } catch (e) {
-      return { ok: false, error: String(e) };
-    }
-  })();
+  return withTimeout(download(msg.url), FETCH_TIMEOUT).catch((e) => ({
+    ok: false,
+    error: String(e),
+  }));
 });

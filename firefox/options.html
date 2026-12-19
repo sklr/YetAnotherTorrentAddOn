@@ -70,8 +70,14 @@
     <h2>Behaviour</h2>
     <label class="check">
       <input type="checkbox" id="interceptClicks">
-      Send magnet links and torrent downloads to the client when clicked
+      Send magnet and .torrent links to the client when clicked
       <br><small>When off, use the context menu entry instead.</small>
+    </label>
+
+    <label class="check">
+      <input type="checkbox" id="interceptDownloads">
+      Send torrent downloads to the client instead of saving them
+      <br><small>For links that only turn out to be a torrent once the download starts (dl.php?id=…).</small>
     </label>
 
     <label class="check">

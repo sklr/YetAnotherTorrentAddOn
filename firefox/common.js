@@ -25,6 +25,7 @@ const DEFAULTS = {
   tags: "",
   startPaused: false,
   interceptClicks: true,
+  interceptDownloads: true,
   showContextMenu: true,
   askSavePath: false,
   recentPathsCount: 10,
@@ -129,6 +130,10 @@ async function getSettings() {
     await saveSettings(s);
   }
 
+  // Download catching used to be part of the click option; keep that choice.
+  if (!("interceptDownloads" in stored)) s.interceptDownloads = s.interceptClicks;
+  // False until the options have been saved once (the address is a default).
+  s.configured = "serverUrl" in stored;
   if (!(s.client in CLIENT_NAMES)) s.client = DEFAULT_CLIENT;
   const count = Math.trunc(Number(s.recentPathsCount));
   s.recentPathsCount = Number.isFinite(count)

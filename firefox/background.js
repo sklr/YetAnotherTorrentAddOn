@@ -12,9 +12,22 @@ const SELF_URL = browser.runtime.getURL("");
 // to the configured server.
 // ---------------------------------------------------------------------------
 
+// Only requests carrying this mark are rewritten, and any other request from
+// the extension to the client's address is cancelled. Without that, a site
+// could redirect the download of a "torrent" to the client's API and have it
+// arrive there looking like the client's own web interface.
+const API_MARK = "x-yatao-request";
+const API_SECRET = randomHex(16);
+
+function prepareApiRequest(url, init) {
+  return [url, { ...init, headers: { ...(init.headers || {}), [API_MARK]: API_SECRET } }];
+}
+
 let headerListener = null;
+let serverOrigin = ""; // origin of the configured client, "" if none
 
 function installHeaderRewrite(serverUrl) {
+  serverOrigin = "";
   if (headerListener) {
     browser.webRequest.onBeforeSendHeaders.removeListener(headerListener);
     headerListener = null;
@@ -27,14 +40,20 @@ function installHeaderRewrite(serverUrl) {
     return; // not configured yet
   }
   if (!/^https?:$/.test(server.protocol)) return;
+  serverOrigin = server.origin;
 
   headerListener = (details) => {
     if (!(details.originUrl || "").startsWith(SELF_URL)) return {};
     // Match patterns can't contain a port, so check the full origin here.
     if (new URL(details.url).origin !== server.origin) return {};
 
+    const marked = details.requestHeaders.some(
+      (h) => h.name.toLowerCase() === API_MARK && h.value === API_SECRET
+    );
+    if (!marked) return { cancel: true };
+
     const headers = details.requestHeaders.filter(
-      (h) => !/^(origin|referer)$/i.test(h.name)
+      (h) => !/^(origin|referer)$/i.test(h.name) && h.name.toLowerCase() !== API_MARK
     );
     headers.push(
       { name: "Origin", value: server.origin },
@@ -59,7 +78,7 @@ async function qbFetch(settings, path, init = {}) {
     throw new Error("No qBittorrent server configured. Open the extension's options.");
   }
   try {
-    return await fetch(settings.serverUrl + path, {
+    return await apiFetch(settings.serverUrl + path, {
       credentials: "include", // the session cookie lives in Firefox's cookie jar
       cache: "no-store",
       ...init,
@@ -134,8 +153,9 @@ async function fetchViaPage(url, source) {
 
 async function fetchDirect(url) {
   try {
-    const res = await fetch(url, { credentials: "include" });
+    const res = await timedFetch(url, { credentials: "include" }, DOWNLOAD_TIMEOUT);
     if (!res.ok) return null;
+    if (Number(res.headers.get("content-length")) > MAX_TORRENT_BYTES) return null;
     return {
       data: await res.arrayBuffer(),
       disposition: res.headers.get("content-disposition"),
@@ -168,7 +188,9 @@ async function fetchTorrentFile(url, source) {
 
   if (!got) {
     if (sawOther) {
-      throw new Error("That link didn't return a torrent file (maybe a login or download page).");
+      const error = new Error("That link didn't return a torrent file (maybe a login or download page).");
+      error.notTorrent = true; // an ordinary page; a clicked link can simply be opened
+      throw error;
     }
     return null;
   }
@@ -233,7 +255,7 @@ async function qbAdd(settings, payload, { savePath, priority }) {
   // case when qBittorrent still has to download the .torrent from a URL.
   const immediate = Boolean(payload.file) || /^magnet:/i.test(payload.url);
   const wantsPriority = priority !== "normal";
-  const marker = wantsPriority && immediate ? `yatao-${crypto.randomUUID().slice(0, 8)}` : "";
+  const marker = wantsPriority && immediate ? `yatao-${randomHex(4)}` : "";
   const tags = [settings.tags, marker].filter(Boolean).join(",");
   if (payload.file) form.append("torrents", payload.file, payload.file.name);
   else form.append("urls", payload.url);
@@ -321,13 +343,17 @@ async function trRpc(settings, method, args = {}) {
 
     let res;
     try {
-      res = await fetch(trEndpoint(settings), {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ method, arguments: args }),
-        credentials: "omit", // auth goes in the header; avoids a browser login prompt
-        cache: "no-store",
-      });
+      res = await apiFetch(
+        trEndpoint(settings),
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ method, arguments: args }),
+          credentials: "omit", // auth goes in the header; avoids a browser login prompt
+          cache: "no-store",
+        },
+        settings.timeoutMs
+      );
     } catch (e) {
       throw new Error(`Can't reach Transmission at ${settings.serverUrl} (${e.message})`);
     }
@@ -406,6 +432,7 @@ async function activeClient() {
 
 async function addTorrent(link, source) {
   const { settings, clientName, client } = await activeClient();
+  checkLink(link, settings, clientName);
   let name = describe(link);
   let payload = { url: link };
 
@@ -435,24 +462,30 @@ async function detectClient(settings) {
   if (!settings.serverUrl) {
     throw new Error("Enter the address of your torrent client.");
   }
+  settings = { ...settings, timeoutMs: PROBE_TIMEOUT }; // don't wait long on each guess
   let reached = false;
+  let unreachable = 0;
 
   // Transmission: its RPC endpoint answers 409 with a session id, or 401 with
   // a "Transmission" realm when it wants a login.
   try {
-    const res = await fetch(trEndpoint(settings), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ method: "session-get" }),
-      credentials: "omit",
-      cache: "no-store",
-    });
+    const res = await apiFetch(
+      trEndpoint(settings),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ method: "session-get" }),
+        credentials: "omit",
+        cache: "no-store",
+      },
+      PROBE_TIMEOUT
+    );
     reached = true;
     if (res.headers.get("X-Transmission-Session-Id")) return "transmission";
     if (/transmission/i.test(res.headers.get("WWW-Authenticate") || "")) return "transmission";
     if (/transmission/i.test(res.headers.get("Server") || "")) return "transmission";
   } catch {
-    // not reachable on this path; try the others
+    unreachable++; // not reachable on this path; try the others
   }
 
   // qBittorrent: the version endpoint answers with a version number. When it
@@ -460,17 +493,22 @@ async function detectClient(settings) {
   // other clients have been ruled out.
   let maybeQbittorrent = false;
   try {
-    const res = await fetch(settings.serverUrl + "/api/v2/app/webapiVersion", {
-      credentials: "include",
-      cache: "no-store",
-    });
+    const res = await apiFetch(
+      settings.serverUrl + "/api/v2/app/webapiVersion",
+      { credentials: "include", cache: "no-store" },
+      PROBE_TIMEOUT
+    );
     reached = true;
     if (res.ok && /^\d+(\.\d+)+$/.test((await res.text()).trim())) return "qbittorrent";
     maybeQbittorrent =
       (res.status === 401 || res.status === 403) && !res.headers.get("WWW-Authenticate");
   } catch {
-    // fall through
+    unreachable++;
   }
+
+  // Two addresses on the server gave no answer at all: it is down or the
+  // address is wrong, and trying six more clients would only take longer.
+  if (unreachable === 2) throw new Error(`Can't reach a server at ${settings.serverUrl}.`);
 
   for (const [id, client] of Object.entries(EXTRA_CLIENTS)) {
     try {
@@ -603,7 +641,9 @@ function describe(link) {
 }
 
 // source: { tabId, frameId } of the page the link came from, if known.
-async function send(link, source) {
+// fromClick: the link was clicked on a page, which can still open it normally
+// if it turns out to be an ordinary page.
+async function send(link, source, fromClick = false) {
   try {
     const { name, passedUrl, cancelled, clientName, warning } = await addTorrent(link, source);
     if (cancelled) return { ok: false, message: "Cancelled" };
@@ -618,6 +658,7 @@ async function send(link, source) {
     }
     return { ok: true };
   } catch (e) {
+    if (e.notTorrent && fromClick) return { ok: false, notTorrent: true };
     notify("Failed to add torrent", e.message);
     return { ok: false, message: e.message };
   }
@@ -648,14 +689,16 @@ function clientUiUrl(settings) {
   return settings.serverUrl + "/";
 }
 
-// Toolbar button: open the client's web UI, or the options if nothing is set up.
+// Toolbar button: open the client's web UI, or the options if nothing is set
+// up yet or the address is not one a tab can open.
 browser.browserAction.onClicked.addListener(async () => {
   const settings = await getSettings();
-  if (!settings.serverUrl) {
+  const url = settings.configured ? clientUiUrl(settings) : "";
+  if (!/^https?:\/\//i.test(url)) {
     browser.runtime.openOptionsPage();
     return;
   }
-  browser.tabs.create({ url: clientUiUrl(settings) });
+  browser.tabs.create({ url }).catch(() => browser.runtime.openOptionsPage());
 });
 
 browser.menus.onClicked.addListener((info, tab) => {
@@ -665,8 +708,15 @@ browser.menus.onClicked.addListener((info, tab) => {
 
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (msg?.type === "add" && typeof msg.url === "string") {
-    return send(msg.url, sender.tab ? { tabId: sender.tab.id, frameId: sender.frameId || 0 } : null);
+    return send(
+      msg.url,
+      sender.tab ? { tabId: sender.tab.id, frameId: sender.frameId || 0 } : null,
+      true
+    );
   }
+  // Everything else is for the extension's own pages, not for content scripts.
+  if (sender.id !== browser.runtime.id || !(sender.url || "").startsWith(SELF_URL)) return;
+
   if (msg?.type === "dialogInit") {
     return Promise.resolve(pendingDialogs.get(msg.id)?.info || null);
   }
@@ -704,11 +754,17 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 // and send it to the torrent client.
 // ---------------------------------------------------------------------------
 
-let interceptEnabled = DEFAULTS.interceptClicks;
+let downloadsEnabled = DEFAULTS.interceptDownloads;
 
 browser.webRequest.onHeadersReceived.addListener(
   (details) => {
-    if (!interceptEnabled || details.method !== "GET" || details.statusCode !== 200) return {};
+    if (!downloadsEnabled || details.method !== "GET" || details.statusCode !== 200) return {};
+    // Leave the client's own web interface alone (its "export .torrent").
+    try {
+      if (serverOrigin && new URL(details.url).origin === serverOrigin) return {};
+    } catch {
+      return {};
+    }
 
     let type = "";
     let disposition = "";
@@ -734,7 +790,7 @@ browser.webRequest.onHeadersReceived.addListener(
 
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
-  if (changes.interceptClicks) interceptEnabled = changes.interceptClicks.newValue;
+  if (changes.interceptDownloads) downloadsEnabled = changes.interceptDownloads.newValue;
   if (changes.serverUrl) {
     getSettings().then((s) => installHeaderRewrite(s.serverUrl));
   }
@@ -744,7 +800,7 @@ browser.storage.onChanged.addListener((changes, area) => {
 });
 
 getSettings().then((s) => {
-  interceptEnabled = s.interceptClicks;
+  downloadsEnabled = s.interceptDownloads;
   installHeaderRewrite(s.serverUrl);
   updateMenu(s);
 });

@@ -7,7 +7,9 @@
 importScripts("common.js", "clients.js");
 
 const MENU_ID = "send-torrent";
-const HEADER_RULE_ID = 1;
+const SELF_URL = chrome.runtime.getURL("");
+const HEADER_RULE_ID = 1; // requests that change something (POST and the like)
+const HEADER_RULE_GET_ID = 2; // GET requests carrying the mark below
 const ICON = "icons/icon-128.png";
 
 // ---------------------------------------------------------------------------
@@ -16,10 +18,23 @@ const ICON = "icons/icon-128.png";
 // qBittorrent rejects API requests whose Origin/Referer don't match its own
 // host, and requests from an extension carry a chrome-extension:// origin. A
 // declarativeNetRequest rule rewrites those two headers, but only on requests
-// this extension itself makes to the configured server.
+// this extension itself makes to the client's API.
+//
+// A rule can't tell an API request from the download of a .torrent that a site
+// redirected to the client's address, and that one must not be rewritten. The
+// download is always a GET, so: every other method is rewritten, and a GET
+// only when its address carries a mark no site can know.
 // ---------------------------------------------------------------------------
 
-let headerRuleFor = null; // server URL the rule is currently installed for
+const API_MARK = "yatao_k";
+const API_SECRET = randomHex(16); // new each time the service worker starts
+
+function prepareApiRequest(url, init) {
+  if ((init.method || "GET").toUpperCase() !== "GET") return [url, init];
+  return [`${url}${url.includes("?") ? "&" : "?"}${API_MARK}=${API_SECRET}`, init];
+}
+
+let headerRuleFor = null; // server URL the rules are currently installed for
 
 async function ensureHeaderRule(serverUrl) {
   if (headerRuleFor === serverUrl) return;
@@ -32,25 +47,35 @@ async function ensureHeaderRule(serverUrl) {
     // not configured yet
   }
   if (server && /^https?:$/.test(server.protocol)) {
-    addRules.push({
-      id: HEADER_RULE_ID,
-      priority: 1,
-      action: {
-        type: "modifyHeaders",
-        requestHeaders: [
-          { header: "Origin", operation: "set", value: server.origin },
-          { header: "Referer", operation: "set", value: server.origin + "/" },
-        ],
+    const action = {
+      type: "modifyHeaders",
+      requestHeaders: [
+        { header: "Origin", operation: "set", value: server.origin },
+        { header: "Referer", operation: "set", value: server.origin + "/" },
+      ],
+    };
+    const common = { initiatorDomains: [chrome.runtime.id], resourceTypes: ["xmlhttprequest"] };
+    addRules.push(
+      {
+        id: HEADER_RULE_ID,
+        priority: 1,
+        action,
+        condition: {
+          ...common,
+          urlFilter: `|${server.origin}/`,
+          requestMethods: ["post", "put", "patch", "delete"],
+        },
       },
-      condition: {
-        urlFilter: `|${server.origin}/`,
-        initiatorDomains: [chrome.runtime.id],
-        resourceTypes: ["xmlhttprequest"],
-      },
-    });
+      {
+        id: HEADER_RULE_GET_ID,
+        priority: 1,
+        action,
+        condition: { ...common, urlFilter: `|${server.origin}/*${API_MARK}=${API_SECRET}` },
+      }
+    );
   }
   await chrome.declarativeNetRequest.updateSessionRules({
-    removeRuleIds: [HEADER_RULE_ID],
+    removeRuleIds: [HEADER_RULE_ID, HEADER_RULE_GET_ID],
     addRules,
   });
   headerRuleFor = serverUrl;
@@ -66,7 +91,7 @@ async function qbFetch(settings, path, init = {}) {
   }
   await ensureHeaderRule(settings.serverUrl);
   try {
-    return await fetch(settings.serverUrl + path, {
+    return await apiFetch(settings.serverUrl + path, {
       credentials: "include", // the session cookie lives in the browser's cookie jar
       cache: "no-store",
       ...init,
@@ -92,12 +117,19 @@ async function login(settings) {
   if (text === "Fails.") throw new Error("Login failed. Check the username and password.");
 }
 
+// The login worked but the request after it did not: the session cookie was
+// not kept, or the Origin/Referer rewrite above did not apply.
+const QB_REFUSED =
+  "qBittorrent accepted the login but refused the request after it. " +
+  "If Chrome blocks third-party cookies, allow them for the qBittorrent address.";
+
 // Run a request, logging in and retrying once if the session is missing/expired.
 async function authedFetch(settings, path, init) {
   let res = await qbFetch(settings, path, init);
   if (res.status === 401 || res.status === 403) {
     await login(settings);
     res = await qbFetch(settings, path, init);
+    if (res.status === 401 || res.status === 403) throw new Error(QB_REFUSED);
   }
   return res;
 }
@@ -143,8 +175,9 @@ async function fetchViaPage(url, source) {
 
 async function fetchDirect(url) {
   try {
-    const res = await fetch(url, { credentials: "include" });
+    const res = await timedFetch(url, { credentials: "include" }, DOWNLOAD_TIMEOUT);
     if (!res.ok) return null;
+    if (Number(res.headers.get("content-length")) > MAX_TORRENT_BYTES) return null;
     return {
       data: await res.arrayBuffer(),
       disposition: res.headers.get("content-disposition"),
@@ -177,7 +210,9 @@ async function fetchTorrentFile(url, source) {
 
   if (!got) {
     if (sawOther) {
-      throw new Error("That link didn't return a torrent file (maybe a login or download page).");
+      const error = new Error("That link didn't return a torrent file (maybe a login or download page).");
+      error.notTorrent = true; // an ordinary page; a clicked link can simply be opened
+      throw error;
     }
     return null;
   }
@@ -242,7 +277,7 @@ async function qbAdd(settings, payload, { savePath, priority }) {
   // case when qBittorrent still has to download the .torrent from a URL.
   const immediate = Boolean(payload.file) || /^magnet:/i.test(payload.url);
   const wantsPriority = priority !== "normal";
-  const marker = wantsPriority && immediate ? `yatao-${crypto.randomUUID().slice(0, 8)}` : "";
+  const marker = wantsPriority && immediate ? `yatao-${randomHex(4)}` : "";
   const tags = [settings.tags, marker].filter(Boolean).join(",");
   if (payload.file) form.append("torrents", payload.file, payload.file.name);
   else form.append("urls", payload.url);
@@ -280,6 +315,7 @@ async function qbAdd(settings, payload, { savePath, priority }) {
 async function qbTest(settings) {
   await login(settings); // always log in, so wrong credentials are reported
   const res = await qbFetch(settings, "/api/v2/app/version");
+  if (res.status === 401 || res.status === 403) throw new Error(QB_REFUSED);
   if (!res.ok) throw new Error(`Logged in, but the version check returned HTTP ${res.status}.`);
   return `Connected to qBittorrent ${(await res.text()).trim()}`;
 }
@@ -330,13 +366,17 @@ async function trRpc(settings, method, args = {}) {
 
     let res;
     try {
-      res = await fetch(trEndpoint(settings), {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ method, arguments: args }),
-        credentials: "omit", // auth goes in the header; avoids a browser login prompt
-        cache: "no-store",
-      });
+      res = await apiFetch(
+        trEndpoint(settings),
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ method, arguments: args }),
+          credentials: "omit", // auth goes in the header; avoids a browser login prompt
+          cache: "no-store",
+        },
+        settings.timeoutMs
+      );
     } catch (e) {
       throw new Error(`Can't reach Transmission at ${settings.serverUrl} (${e.message})`);
     }
@@ -420,24 +460,30 @@ async function detectClient(settings) {
     throw new Error("Enter the address of your torrent client.");
   }
   await ensureHeaderRule(settings.serverUrl);
+  settings = { ...settings, timeoutMs: PROBE_TIMEOUT }; // don't wait long on each guess
   let reached = false;
+  let unreachable = 0;
 
   // Transmission: its RPC endpoint answers 409 with a session id, or 401 with
   // a "Transmission" realm when it wants a login.
   try {
-    const res = await fetch(trEndpoint(settings), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ method: "session-get" }),
-      credentials: "omit",
-      cache: "no-store",
-    });
+    const res = await apiFetch(
+      trEndpoint(settings),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ method: "session-get" }),
+        credentials: "omit",
+        cache: "no-store",
+      },
+      PROBE_TIMEOUT
+    );
     reached = true;
     if (res.headers.get("X-Transmission-Session-Id")) return "transmission";
     if (/transmission/i.test(res.headers.get("WWW-Authenticate") || "")) return "transmission";
     if (/transmission/i.test(res.headers.get("Server") || "")) return "transmission";
   } catch {
-    // not reachable on this path; try the others
+    unreachable++; // not reachable on this path; try the others
   }
 
   // qBittorrent: the version endpoint answers with a version number. When it
@@ -445,17 +491,22 @@ async function detectClient(settings) {
   // other clients have been ruled out.
   let maybeQbittorrent = false;
   try {
-    const res = await fetch(settings.serverUrl + "/api/v2/app/webapiVersion", {
-      credentials: "include",
-      cache: "no-store",
-    });
+    const res = await apiFetch(
+      settings.serverUrl + "/api/v2/app/webapiVersion",
+      { credentials: "include", cache: "no-store" },
+      PROBE_TIMEOUT
+    );
     reached = true;
     if (res.ok && /^\d+(\.\d+)+$/.test((await res.text()).trim())) return "qbittorrent";
     maybeQbittorrent =
       (res.status === 401 || res.status === 403) && !res.headers.get("WWW-Authenticate");
   } catch {
-    // fall through
+    unreachable++;
   }
+
+  // Two addresses on the server gave no answer at all: it is down or the
+  // address is wrong, and trying six more clients would only take longer.
+  if (unreachable === 2) throw new Error(`Can't reach a server at ${settings.serverUrl}.`);
 
   for (const [id, client] of Object.entries(EXTRA_CLIENTS)) {
     try {
@@ -543,9 +594,12 @@ async function complete(job, options) {
 }
 
 // source: { tabId, frameId } of the page the link came from, if known.
-async function send(link, source) {
+// fromClick: the link was clicked on a page, which can still open it normally
+// if it turns out to be an ordinary page.
+async function send(link, source, fromClick = false) {
   try {
     const { settings, clientName } = await activeClient();
+    checkLink(link, settings, clientName);
     const job = { link, name: describe(link), file: null };
     if (!/^magnet:/i.test(link)) {
       job.file = await fetchTorrentFile(link, source);
@@ -559,6 +613,7 @@ async function send(link, source) {
     }
     return { ok: true };
   } catch (e) {
+    if (e.notTorrent && fromClick) return { ok: false, notTorrent: true };
     notify("Failed to add torrent", e.message);
     return { ok: false, message: e.message };
   }
@@ -591,7 +646,13 @@ async function openDialog(job, settings, clientName) {
     windowId: null,
     info: { name: job.name, clientName, initial: settings.savePath, defaultPath, recentPaths },
   };
-  await chrome.storage.session.set({ [jobKey(id)]: record });
+  try {
+    await chrome.storage.session.set({ [jobKey(id)]: record });
+  } catch {
+    // Too large for session storage: let the client fetch the link itself.
+    record.fileData = null;
+    await chrome.storage.session.set({ [jobKey(id)]: record });
+  }
 
   try {
     const win = await chrome.windows.create({
@@ -600,8 +661,13 @@ async function openDialog(job, settings, clientName) {
       width: 580,
       height: 400, // the dialog resizes itself to fit its content
     });
-    record.windowId = win.id;
-    await chrome.storage.session.set({ [jobKey(id)]: record });
+    // Note the window, unless the dialog was answered in the meantime.
+    if ((await chrome.storage.session.get(jobKey(id)))[jobKey(id)]) {
+      record.windowId = win.id;
+      await chrome.storage.session.set({ [jobKey(id)]: record });
+    } else {
+      chrome.windows.remove(win.id).catch(() => {});
+    }
   } catch (e) {
     await chrome.storage.session.remove(jobKey(id));
     throw new Error(`Couldn't open the save folder dialog (${e.message})`);
@@ -655,7 +721,11 @@ chrome.windows.onRemoved.addListener(async (windowId) => {
 const HANDLERS = {
   async add(msg, sender) {
     if (typeof msg.url !== "string") return { ok: false, message: "No link." };
-    return send(msg.url, sender.tab ? { tabId: sender.tab.id, frameId: sender.frameId || 0 } : null);
+    return send(
+      msg.url,
+      sender.tab ? { tabId: sender.tab.id, frameId: sender.frameId || 0 } : null,
+      true
+    );
   },
   async dialogInit(msg) {
     const key = jobKey(msg.id);
@@ -677,6 +747,9 @@ const HANDLERS = {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const handler = msg && Object.hasOwn(HANDLERS, msg.type) ? HANDLERS[msg.type] : null;
   if (!handler) return;
+  // Content scripts may only ask to add a link; the rest is for our own pages.
+  const fromSelf = sender.id === chrome.runtime.id && (sender.url || "").startsWith(SELF_URL);
+  if (msg.type !== "add" && !fromSelf) return;
   handler(msg, sender).then(sendResponse, (e) => sendResponse({ ok: false, message: e.message }));
   return true; // the answer is sent asynchronously
 });
@@ -700,19 +773,27 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
   }
 
   (async () => {
-    const settings = await getSettings();
-    if (!settings.interceptClicks) {
-      suggest();
-      return;
-    }
-    await chrome.downloads.cancel(item.id);
-    await chrome.downloads.erase({ id: item.id });
+    let cancelled = false;
+    try {
+      const settings = await getSettings();
+      if (!settings.interceptDownloads) {
+        suggest();
+        return;
+      }
+      await chrome.downloads.cancel(item.id);
+      cancelled = true;
+      await chrome.downloads.erase({ id: item.id }).catch(() => {});
 
-    // The download doesn't say which tab started it; the active one is the
-    // best guess, and a wrong guess just falls back to a direct download.
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    await send(url, tab ? { tabId: tab.id, frameId: 0 } : null);
-  })().catch(() => {});
+      // The download doesn't say which tab started it; the active one is the
+      // best guess, and a wrong guess just falls back to a direct download.
+      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      await send(url, tab ? { tabId: tab.id, frameId: 0 } : null);
+    } catch (e) {
+      // Never leave the download waiting for an answer.
+      if (cancelled) notify("Failed to add torrent", e.message);
+      else suggest();
+    }
+  })();
   return true; // suggest() may be called asynchronously
 });
 
@@ -720,11 +801,12 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
 // Context menu and toolbar button
 // ---------------------------------------------------------------------------
 
-async function refreshUi() {
+async function applyUi() {
   const settings = await getSettings();
   const clientName = CLIENT_NAMES[settings.client];
   chrome.action.setTitle({ title: `Open ${clientName}` });
-  chrome.contextMenus.removeAll(() => {
+  await chrome.contextMenus.removeAll();
+  await new Promise((resolve) => {
     chrome.contextMenus.create(
       {
         id: MENU_ID,
@@ -732,9 +814,19 @@ async function refreshUi() {
         contexts: ["link"],
         visible: settings.showContextMenu,
       },
-      () => void chrome.runtime.lastError
+      () => {
+        void chrome.runtime.lastError;
+        resolve();
+      }
     );
   });
+}
+
+// One at a time, so two quick changes can't leave the older title behind.
+let uiQueue = Promise.resolve();
+
+function refreshUi() {
+  uiQueue = uiQueue.then(applyUi).catch(() => {});
 }
 
 chrome.runtime.onInstalled.addListener(refreshUi);
@@ -759,12 +851,14 @@ function clientUiUrl(settings) {
   return settings.serverUrl + "/";
 }
 
-// Toolbar button: open the client's web UI, or the options if nothing is set up.
+// Toolbar button: open the client's web UI, or the options if nothing is set
+// up yet or the address is not one a tab can open.
 chrome.action.onClicked.addListener(async () => {
   const settings = await getSettings();
-  if (!settings.serverUrl) {
+  const url = settings.configured ? clientUiUrl(settings) : "";
+  if (!/^https?:\/\//i.test(url)) {
     chrome.runtime.openOptionsPage();
     return;
   }
-  chrome.tabs.create({ url: clientUiUrl(settings) });
+  chrome.tabs.create({ url }).catch(() => chrome.runtime.openOptionsPage());
 });

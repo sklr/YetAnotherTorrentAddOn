@@ -1,9 +1,10 @@
 "use strict";
 
-// Torrent clients other than qBittorrent and Transmission.
+// Helpers shared by both browsers, and the torrent clients other than
+// qBittorrent and Transmission.
 //
 // This file is identical in firefox/ and chrome/. It is loaded before
-// background.js and uses bufferToBase64() from there.
+// background.js and uses bufferToBase64() and prepareApiRequest() from there.
 //
 // Every client offers:
 //   add(settings, payload, { savePath, priority }) -> warning text or ""
@@ -13,6 +14,55 @@
 //   probe(settings)           -> true if this client answers at the address
 //   uiUrl(settings)           -> address of the client's own web interface
 
+const API_TIMEOUT = 20000; // ms; an unanswered request must not hang a send
+const PROBE_TIMEOUT = 8000; // while working out which client is at an address
+const DOWNLOAD_TIMEOUT = 25000; // fetching a .torrent from a site
+const MAX_TORRENT_BYTES = 32 * 1024 * 1024;
+
+function randomHex(bytes) {
+  return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) =>
+    b.toString(16).padStart(2, "0")
+  ).join("");
+}
+
+// fetch() that gives up after `ms`, also while the body is still arriving.
+async function timedFetch(url, init = {}, ms = API_TIMEOUT) {
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (e) {
+    if (controller.signal.aborted) {
+      throw new Error(`no answer within ${Math.round(ms / 1000)} seconds`);
+    }
+    throw e;
+  }
+}
+
+// A request to the torrent client's API. prepareApiRequest() (background.js)
+// marks it, so that only these requests get the client's own Origin/Referer.
+function apiFetch(url, init = {}, ms = API_TIMEOUT) {
+  const [markedUrl, markedInit] = prepareApiRequest(url, init);
+  return timedFetch(markedUrl, markedInit, ms);
+}
+
+// Refuse links that must never be fetched or handed to the client: anything
+// that is not a magnet or web link, and links to the client's own address
+// (a page could otherwise make the extension call the client's API).
+function checkLink(link, settings, clientName) {
+  if (/^magnet:/i.test(link)) return;
+  if (!/^https?:\/\//i.test(link)) {
+    throw new Error("Only magnet links and http(s) links can be sent.");
+  }
+  let sameServer = false;
+  try {
+    sameServer = new URL(link).origin === new URL(settings.serverUrl).origin;
+  } catch {
+    // an unparsable address is refused by the fetch itself
+  }
+  if (sameServer) throw new Error(`That link points at ${clientName} itself.`);
+}
+
 function basicAuth(settings) {
   if (!settings.username && !settings.password) return {};
   const login = new TextEncoder().encode(`${settings.username}:${settings.password}`);
@@ -21,7 +71,7 @@ function basicAuth(settings) {
 
 async function reach(clientName, settings, url, init = {}) {
   try {
-    return await fetch(url, { cache: "no-store", ...init });
+    return await apiFetch(url, { cache: "no-store", ...init }, settings.timeoutMs);
   } catch (e) {
     throw new Error(`Can't reach ${clientName} at ${settings.serverUrl} (${e.message})`);
   }
@@ -78,7 +128,18 @@ async function delugeSession(settings) {
     if (!hosts || !hosts.length) {
       throw new Error("The Deluge web UI has no daemon to connect to.");
     }
-    await delugeCall(settings, "web.connect", [hosts[0][0]]);
+    // The first daemon in the list may be offline; take the first that connects.
+    let connected = false;
+    for (const host of hosts) {
+      try {
+        await delugeCall(settings, "web.connect", [host[0]]);
+        connected = await delugeCall(settings, "web.connected");
+      } catch {
+        connected = false;
+      }
+      if (connected) break;
+    }
+    if (!connected) throw new Error("The Deluge web UI could not connect to a daemon.");
   }
 }
 
@@ -127,12 +188,16 @@ async function delugeAdd(settings, payload, { savePath, priority }) {
 async function delugeTest(settings) {
   await delugeSession(settings);
   let version = "";
-  try {
-    version = await delugeCall(settings, "daemon.info");
-  } catch {
-    // older daemons; the connection itself is fine
+  // Deluge 2 has daemon.get_version, Deluge 1.3 has daemon.info.
+  for (const method of ["daemon.get_version", "daemon.info"]) {
+    try {
+      version = await delugeCall(settings, method);
+      if (version) break;
+    } catch {
+      // not in this version; the connection itself is fine
+    }
   }
-  return `Connected to Deluge ${version || ""}`.trim();
+  return `Connected to Deluge ${typeof version === "string" ? version : ""}`.trim();
 }
 
 async function delugeDefaultSavePath(settings) {
@@ -198,17 +263,22 @@ async function aria2Add(settings, payload, { savePath, priority }) {
   if (savePath) options.dir = savePath;
   if (settings.startPaused) options.pause = "true";
 
-  const gid = payload.file
-    ? await aria2Call(settings, "addTorrent", [await fileBase64(payload.file), [], options])
-    : await aria2Call(settings, "addUri", [[payload.url], options]);
+  // aria2's priority is the position in its download queue, given when adding:
+  // 0 is the front, and leaving it out puts the download at the end.
+  const position = priority === "high" ? [0] : [];
 
-  if (priority !== "normal") {
-    try {
-      // aria2's priority is the position in its download queue.
-      await aria2Call(settings, "changePosition", [gid, 0, priority === "high" ? "POS_SET" : "POS_END"]);
-    } catch {
-      return "The priority could not be set.";
+  if (!payload.file) {
+    await aria2Call(settings, "addUri", [[payload.url], options, ...position]);
+    return "";
+  }
+  try {
+    await aria2Call(settings, "addTorrent", [await fileBase64(payload.file), [], options, ...position]);
+  } catch (e) {
+    // aria2 drops requests larger than its --rpc-max-request-size (2M by default).
+    if (payload.file.size > 1400000 && /can't reach/i.test(e.message)) {
+      throw new Error(`${e.message} This torrent file may be too large for aria2's rpc-max-request-size.`);
     }
+    throw e;
   }
   return "";
 }
@@ -223,8 +293,12 @@ async function aria2DefaultSavePath(settings) {
 }
 
 async function aria2Probe(settings) {
+  // Other JSON-RPC servers live at /jsonrpc too, so look for aria2's own
+  // answers: a version, or its "Unauthorized" error when a token is needed.
   const body = await aria2Post(settings, "getVersion", []);
-  return Boolean(body) && body.jsonrpc === "2.0";
+  if (!body || body.jsonrpc !== "2.0") return false;
+  if (body.result && typeof body.result.version === "string") return true;
+  return Boolean(body.error) && /unauthorized/i.test(body.error.message || "");
 }
 
 // ---------------------------------------------------------------------------
@@ -288,7 +362,10 @@ async function rtFindEndpoint(settings) {
       unauthorized = true;
       continue;
     }
-    if (res.ok && /<methodResponse>/.test(await res.text())) {
+    if (!res.ok) continue;
+    // Other XML-RPC servers answer at /RPC2 too: require a version, not a fault.
+    const text = await res.text();
+    if (/<methodResponse>/.test(text) && !/<fault>/.test(text) && /<string>\s*\d+\.\d+/.test(text)) {
       rtEndpoints.set(base, endpoint);
       return { endpoint };
     }
@@ -325,11 +402,19 @@ async function rtAdd(settings, payload, { savePath, priority }) {
   if (savePath) commands.push(`d.directory.set="${savePath.replace(/(["\\])/g, "\\$1")}"`);
   if (priority !== "normal") commands.push(`d.priority.set=${RT_PRIORITY[priority]}`);
   const tag = tagList(settings)[0];
-  if (tag) commands.push(`d.custom1.set=${encodeURIComponent(tag)}`); // ruTorrent's label
+  if (tag) commands.push(`d.custom1.set="${encodeURIComponent(tag)}"`); // ruTorrent's label
 
   if (payload.file) {
     const method = settings.startPaused ? "load.raw" : "load.raw_start";
-    await rtCall(settings, method, ["", { base64: await fileBase64(payload.file) }, ...commands]);
+    try {
+      await rtCall(settings, method, ["", { base64: await fileBase64(payload.file) }, ...commands]);
+    } catch (e) {
+      // rTorrent refuses XML-RPC requests over network.xmlrpc.size_limit (512 KB by default).
+      if (payload.file.size > 380000) {
+        throw new Error(`${e.message} This torrent file may be over rTorrent's network.xmlrpc.size_limit.`);
+      }
+      throw e;
+    }
   } else {
     const method = settings.startPaused ? "load.normal" : "load.start";
     await rtCall(settings, method, ["", payload.url, ...commands]);
@@ -397,11 +482,9 @@ async function floodDefaultSavePath(settings) {
 const FLOOD_PRIORITY = { low: 1, normal: 2, high: 3 };
 
 async function floodAdd(settings, payload, { savePath, priority }) {
-  const data = {
-    destination: savePath || (await floodDefaultSavePath(settings)),
-    tags: tagList(settings),
-    start: !settings.startPaused,
-  };
+  // Without a destination Flood picks the folder itself (per tag, or its default).
+  const data = { tags: tagList(settings), start: !settings.startPaused };
+  if (savePath) data.destination = savePath;
   const res = payload.file
     ? await floodRequest(settings, "/torrents/add-files", "POST", {
         ...data,
@@ -446,8 +529,14 @@ async function floodProbe(settings) {
       return false;
     }
   }
-  // Without a session Flood answers 401, and not with a browser login prompt.
-  return res.status === 401 && !res.headers.get("WWW-Authenticate");
+  // Without a session Flood answers 401 with its settings in a JSON body.
+  if (res.status !== 401 || res.headers.get("WWW-Authenticate")) return false;
+  try {
+    const body = await res.json();
+    return body !== null && typeof body === "object" && "configs" in body;
+  } catch {
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -548,7 +637,10 @@ async function utDefaultSavePath(settings) {
 
 async function utProbe(settings) {
   const res = await utFetch(settings, "token.html");
-  if (res.status === 401) return /torrent/i.test(res.headers.get("WWW-Authenticate") || "");
+  // Not just "torrent": a ruTorrent site behind a login must not match.
+  if (res.status === 401) {
+    return /realm="?\s*(u|µ|bit)torrent/i.test(res.headers.get("WWW-Authenticate") || "");
+  }
   return res.ok && Boolean(utTokenFrom(await res.text()));
 }
 
@@ -558,7 +650,27 @@ async function utProbe(settings) {
 
 const synoSessions = new Map(); // server address -> { paths, sid }
 
+const SYNO_LOGIN_ERRORS = {
+  400: "Synology rejected the username or password.",
+  401: "This Synology account is disabled.",
+  402: "This Synology account is not allowed to use Download Station.",
+  403: "This Synology account uses two-step verification, which is not supported.",
+  404: "This Synology account uses two-step verification, which is not supported.",
+  406: "This Synology account uses two-step verification, which is not supported.",
+};
+
+function synoErrorCode(body) {
+  return typeof body.error === "number" ? body.error : body.error && body.error.code;
+}
+
+// The version to ask for: the highest one we know how to use that the NAS has.
+function synoVersion(session, api, wanted) {
+  const max = Number(session.paths[api] && session.paths[api].maxVersion) || 1;
+  return String(Math.min(max, wanted));
+}
+
 const SYNO_ERRORS = {
+  105: "this account is not allowed to use Download Station",
   400: "the upload failed",
   401: "the task limit is reached",
   402: "the destination folder is not allowed",
@@ -607,9 +719,10 @@ async function synoPaths(settings) {
 }
 
 async function synoLogin(settings, session) {
+  const authMax = Number(session.paths["SYNO.API.Auth"].maxVersion) || 2;
   const body = await synoRequest(settings, session.paths["SYNO.API.Auth"].path, {
     api: "SYNO.API.Auth",
-    version: "2",
+    version: authMax >= 7 ? "6" : String(Math.min(authMax, 2)), // DSM 7 : DSM 6
     method: "login",
     account: settings.username,
     passwd: settings.password,
@@ -617,16 +730,12 @@ async function synoLogin(settings, session) {
     format: "sid",
   });
   if (!body.success) {
-    const code = body.error && body.error.code;
-    if (code === 403 || code === 404 || code === 406) {
-      throw new Error("This Synology account uses two-step verification, which is not supported.");
-    }
-    throw new Error("Synology rejected the username or password.");
+    throw new Error(SYNO_LOGIN_ERRORS[synoErrorCode(body)] || SYNO_LOGIN_ERRORS[400]);
   }
   session.sid = body.data.sid;
 }
 
-async function synoCall(settings, api, method, params = {}, file) {
+async function synoCall(settings, api, method, params = {}, file, wantedVersion = 1) {
   let session = synoSessions.get(settings.serverUrl);
   if (!session) {
     session = { paths: await synoPaths(settings), sid: null };
@@ -638,13 +747,13 @@ async function synoCall(settings, api, method, params = {}, file) {
     const body = await synoRequest(
       settings,
       session.paths[api].path,
-      { api, version: "1", method, ...params, _sid: session.sid },
+      { api, version: synoVersion(session, api, wantedVersion), method, ...params, _sid: session.sid },
       file
     );
     if (body.success) return body.data || {};
 
-    const code = body.error && body.error.code;
-    if (attempt === 0 && [105, 106, 107, 119].includes(code)) {
+    const code = synoErrorCode(body);
+    if (attempt === 0 && [106, 107, 119].includes(code)) {
       session.sid = null; // the session ran out; log in again
       continue;
     }
@@ -659,10 +768,13 @@ async function synoAdd(settings, payload, { savePath, priority }) {
   const destination = savePath.replace(/^[\\/]+/, "");
   if (destination) params.destination = destination;
 
+  // A destination needs version 2 of the API for files and 3 for links.
   if (payload.file) {
-    await synoCall(settings, "SYNO.DownloadStation.Task", "create", params, payload.file);
+    await synoCall(settings, "SYNO.DownloadStation.Task", "create", params, payload.file, 2);
   } else {
-    await synoCall(settings, "SYNO.DownloadStation.Task", "create", { ...params, uri: payload.url });
+    // Several links are separated by commas, so one in the link is escaped.
+    const uri = payload.url.replace(/,/g, "%2C");
+    await synoCall(settings, "SYNO.DownloadStation.Task", "create", { ...params, uri }, undefined, 3);
   }
 
   const warnings = [];
@@ -678,7 +790,8 @@ async function synoTest(settings) {
 }
 
 async function synoDefaultSavePath(settings) {
-  const config = await synoCall(settings, "SYNO.DownloadStation.Info", "getconfig");
+  // default_destination comes with version 2, and only for administrators.
+  const config = await synoCall(settings, "SYNO.DownloadStation.Info", "getconfig", {}, undefined, 2);
   return config.default_destination || "";
 }
 

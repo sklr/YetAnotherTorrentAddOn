@@ -40,7 +40,7 @@ async function save() {
 async function fetchDefaultSavePath() {
   try {
     const result = await chrome.runtime.sendMessage({ type: "defaultSavePath" });
-    return result.ok ? result.path : "";
+    return result && result.ok ? result.path : "";
   } catch {
     return "";
   }
@@ -48,14 +48,28 @@ async function fetchDefaultSavePath() {
 
 // Save, check the connection, and if no save path was given, fill in
 // qBittorrent's own default download folder.
-form.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  await save();
+async function saveAndTest() {
+  if (!/^https?:\/\//i.test(field("serverUrl").value.trim())) {
+    setStatus("The address must start with http:// or https://", "err");
+    return;
+  }
+  try {
+    await save();
+  } catch (e) {
+    setStatus(`The settings could not be saved: ${e.message}`, "err");
+    return;
+  }
   setStatus("Testing…");
 
-  const result = await chrome.runtime.sendMessage({ type: "test" });
-  if (!result.ok) {
-    setStatus(`Saved, but the connection failed: ${result.message}`, "err");
+  let result;
+  try {
+    result = await chrome.runtime.sendMessage({ type: "test" });
+  } catch (e) {
+    result = { ok: false, message: e.message };
+  }
+  if (!result || !result.ok) {
+    const reason = (result && result.message) || "the extension gave no answer";
+    setStatus(`Saved, but the connection failed: ${reason}`, "err");
     return;
   }
 
@@ -64,10 +78,23 @@ form.addEventListener("submit", async (e) => {
     const path = await fetchDefaultSavePath();
     if (path) {
       savePath.value = path;
-      await save();
+      await save().catch(() => {});
     }
   }
   setStatus(`Saved. ${result.message}`, "ok");
+}
+
+const submitButton = form.querySelector("button[type=submit]");
+
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (submitButton.disabled) return; // a test is already running
+  submitButton.disabled = true;
+  try {
+    await saveAndTest();
+  } finally {
+    submitButton.disabled = false;
+  }
 });
 
 load();
