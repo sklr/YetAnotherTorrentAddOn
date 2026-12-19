@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Send torrent</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --text: #1b1d23;
+      --muted: #666c7a;
+      --border: #d5d9e0;
+      --hover: #eef2f8;
+      --accent: #2f67ba;
+      --accent-hover: #26559b;
+      --accent-text: #ffffff;
+      --focus: rgba(47, 103, 186, .3);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #1c1b22;
+        --surface: #2b2a33;
+        --text: #fbfbfe;
+        --muted: #a9a8b5;
+        --border: #45444f;
+        --hover: #383742;
+        --accent: #5b93e6;
+        --accent-hover: #74a5ec;
+        --accent-text: #10131a;
+        --focus: rgba(91, 147, 230, .35);
+      }
+    }
+
+    * { box-sizing: border-box; }
+    /* display rules below must not un-hide elements with the hidden attribute */
+    [hidden] { display: none !important; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.4 system-ui, sans-serif;
+    }
+    form { min-height: 100%; display: flex; flex-direction: column; }
+
+    header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 16px 20px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    header img { width: 34px; height: 34px; flex: none; }
+    .eyebrow { font-size: 12px; color: var(--muted); }
+    #name { font-weight: 600; overflow-wrap: anywhere; }
+
+    main { flex: 1; padding: 16px 20px 0; display: flex; flex-direction: column; }
+    .label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+
+    input[type=text] {
+      width: 100%;
+      padding: 9px 11px;
+      font: inherit;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      outline: none;
+    }
+    input[type=text]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus); }
+    #hint { margin-top: 6px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+
+    #recentBlock { margin-top: 16px; }
+    #recent {
+      list-style: none;
+      margin: 0;
+      padding: 4px;
+      max-height: 226px; /* about six rows, then it scrolls */
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    #recent button {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      width: 100%;
+      padding: 7px 9px;
+      font: inherit;
+      color: var(--text);
+      text-align: left;
+      background: none;
+      border: 0;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    #recent button:hover, #recent button:focus-visible { background: var(--hover); outline: none; }
+    #recent button.selected { background: var(--focus); font-weight: 600; }
+    #recent button.selected::after {
+      content: "✓";
+      margin-left: auto;
+      padding-left: 10px;
+      color: var(--accent);
+    }
+    #recent svg { flex: none; width: 16px; height: 16px; fill: var(--accent); }
+    #recent span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #recent .dim { color: var(--muted); font-weight: 400; }
+
+    #priorityBlock { margin-top: 16px; flex: none; }
+    .segmented {
+      display: flex;
+      padding: 2px;
+      gap: 2px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    .segmented label { flex: 1; }
+    .segmented input { position: absolute; opacity: 0; pointer-events: none; }
+    .segmented span {
+      display: block;
+      padding: 2px 0;
+      font-size: 13px;
+      text-align: center;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .segmented span:hover { background: var(--hover); }
+    .segmented input:checked + span { color: var(--accent-text); background: var(--accent); font-weight: 600; }
+    .segmented input:focus-visible + span { box-shadow: 0 0 0 3px var(--focus); }
+
+    footer { display: flex; justify-content: flex-end; gap: 8px; padding: 16px 20px; }
+    footer button {
+      padding: 8px 18px;
+      font: inherit;
+      font-weight: 600;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    footer button:hover { background: var(--hover); }
+    footer button:disabled { opacity: .6; cursor: default; }
+    footer button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); }
+    footer button.primary { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
+    footer button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  </style>
+</head>
+<body>
+  <form id="form">
+    <header>
+      <img src="icons/icon-128.png" alt="">
+      <div>
+        <div class="eyebrow" id="client">Send torrent</div>
+        <div id="name"></div>
+      </div>
+    </header>
+
+    <main>
+      <label class="label" for="savePath">Save to folder</label>
+      <input type="text" id="savePath" autocomplete="off" spellcheck="false" autofocus>
+      <div id="hint"></div>
+
+      <div id="recentBlock" hidden>
+        <span class="label">Recent folders</span>
+        <ul id="recent"></ul>
+      </div>
+
+      <div id="priorityBlock">
+        <span class="label" id="priorityLabel">Priority</span>
+        <div class="segmented" role="radiogroup" aria-labelledby="priorityLabel">
+          <label><input type="radio" name="priority" value="low"><span>Low</span></label>
+          <label><input type="radio" name="priority" value="normal" checked><span>Normal</span></label>
+          <label><input type="radio" name="priority" value="high"><span>High</span></label>
+        </div>
+      </div>
+    </main>
+
+    <footer>
+      <button type="button" id="cancel">Cancel</button>
+      <button type="submit" class="primary">Send</button>
+    </footer>
+  </form>
+  <script src="dialog.js"></script>
+</body>
+</html>

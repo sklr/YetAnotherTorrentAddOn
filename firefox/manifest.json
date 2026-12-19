@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "YetAnotherTorrentAddOn",
   "version": "1.0.0",
-  "description": "Send magnet links and .torrent files to qBittorrent or Transmission through their APIs.",
+  "description": "Send magnet links and .torrent files to qBittorrent, Transmission, Deluge, rTorrent, Flood, aria2 and other torrent clients.",
   "icons": {
     "48": "plane.svg",
     "96": "plane.svg"
@@ -16,7 +16,7 @@
     "<all_urls>"
   ],
   "background": {
-    "scripts": ["common.js", "background.js"]
+    "scripts": ["common.js", "clients.js", "background.js"]
   },
   "content_scripts": [
     {
@@ -37,7 +37,7 @@
   },
   "browser_specific_settings": {
     "gecko": {
-      "id": "send-to-qbittorrent@ff-qbit.local",
+      "id": "yetanothertorrentaddon@yatao.addon",
       "strict_min_version": "91.0",
       "data_collection_permissions": {
         "required": ["none"]

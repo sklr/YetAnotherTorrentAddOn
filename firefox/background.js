@@ -390,6 +390,7 @@ async function trDefaultSavePath(settings) {
 const CLIENTS = {
   qbittorrent: { add: qbAdd, test: qbTest, defaultSavePath: qbDefaultSavePath },
   transmission: { add: trAdd, test: trTest, defaultSavePath: trDefaultSavePath },
+  ...EXTRA_CLIENTS, // clients.js
 };
 
 async function activeClient() {
@@ -432,7 +433,7 @@ async function addTorrent(link, source) {
 // Work out which client answers at the configured address.
 async function detectClient(settings) {
   if (!settings.serverUrl) {
-    throw new Error("Enter the address of qBittorrent or Transmission.");
+    throw new Error("Enter the address of your torrent client.");
   }
   let reached = false;
 
@@ -451,27 +452,38 @@ async function detectClient(settings) {
     if (/transmission/i.test(res.headers.get("WWW-Authenticate") || "")) return "transmission";
     if (/transmission/i.test(res.headers.get("Server") || "")) return "transmission";
   } catch {
-    // not reachable on this path; try qBittorrent
+    // not reachable on this path; try the others
   }
 
-  // qBittorrent: the version endpoint answers with a version number, or with
-  // 401/403 when it wants a login.
+  // qBittorrent: the version endpoint answers with a version number. When it
+  // wants a login it only says 401/403, which is too vague to trust before the
+  // other clients have been ruled out.
+  let maybeQbittorrent = false;
   try {
     const res = await fetch(settings.serverUrl + "/api/v2/app/webapiVersion", {
       credentials: "include",
       cache: "no-store",
     });
     reached = true;
-    if (res.status === 401 || res.status === 403) return "qbittorrent";
     if (res.ok && /^\d+(\.\d+)+$/.test((await res.text()).trim())) return "qbittorrent";
+    maybeQbittorrent =
+      (res.status === 401 || res.status === 403) && !res.headers.get("WWW-Authenticate");
   } catch {
     // fall through
   }
 
+  for (const [id, client] of Object.entries(EXTRA_CLIENTS)) {
+    try {
+      if (await client.probe(settings)) return id;
+      reached = true;
+    } catch {
+      // not reachable on this client's path
+    }
+  }
+
+  if (maybeQbittorrent) return "qbittorrent";
   if (!reached) throw new Error(`Can't reach a server at ${settings.serverUrl}.`);
-  throw new Error(
-    `The server at ${settings.serverUrl} doesn't look like qBittorrent or Transmission.`
-  );
+  throw new Error(`The server at ${settings.serverUrl} doesn't look like a supported torrent client.`);
 }
 
 async function testConnection() {
@@ -628,6 +640,8 @@ function updateMenu(settings) {
 
 // The address of the client's own web interface.
 function clientUiUrl(settings) {
+  const extra = EXTRA_CLIENTS[settings.client];
+  if (extra) return extra.uiUrl(settings);
   if (settings.client === "transmission") {
     return trEndpoint(settings).replace(/\/rpc$/i, "/web/");
   }

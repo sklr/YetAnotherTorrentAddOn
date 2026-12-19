@@ -4,6 +4,12 @@
 const CLIENT_NAMES = {
   qbittorrent: "qBittorrent",
   transmission: "Transmission",
+  deluge: "Deluge",
+  rtorrent: "rTorrent",
+  flood: "Flood",
+  aria2: "aria2",
+  utorrent: "µTorrent",
+  synology: "Download Station",
 };
 
 // Which client is in use is not a setting: it is detected from the server

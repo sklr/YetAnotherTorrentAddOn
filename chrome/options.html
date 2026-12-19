@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>YetAnotherTorrentAddOn</title>
+  <style>
+    :root { color-scheme: light dark; background: #fff; color: #15141a; }
+    @media (prefers-color-scheme: dark) {
+      :root { background: #23222b; color: #fbfbfe; }
+    }
+    body { font: 14px system-ui, sans-serif; margin: 0; padding: 16px; max-width: 520px; }
+    h2 { font-size: 15px; margin: 20px 0 8px; }
+    h2:first-child { margin-top: 0; }
+    label.field { display: block; margin-bottom: 10px; }
+    label.field span { display: block; margin-bottom: 3px; }
+    input[type=text], input[type=url], input[type=password] { width: 100%; box-sizing: border-box; padding: 5px 7px; }
+    input[type=number] { width: 90px; box-sizing: border-box; padding: 5px 7px; }
+    label.check { display: block; margin-bottom: 8px; }
+    small { opacity: .7; }
+    label.field input + small { display: block; margin-top: 4px; }
+    .actions { margin-top: 16px; display: flex; gap: 8px; align-items: center; }
+    #status { margin-top: 10px; min-height: 1.3em; }
+    #status.ok { color: #2a8a3e; }
+    #status.err { color: #d0342c; }
+  </style>
+</head>
+<body>
+  <form id="form">
+    <h2>Server</h2>
+    <label class="field">
+      <span>Torrent client address <small>(the client is detected automatically)</small></span>
+      <input type="url" id="serverUrl" placeholder="http://localhost:8080" required>
+      <small>qBittorrent, Transmission, Deluge, rTorrent / ruTorrent, Flood, aria2, µTorrent, Synology Download Station</small>
+    </label>
+    <label class="field">
+      <span>Username <small>(not used by Deluge and aria2)</small></span>
+      <input type="text" id="username" autocomplete="off">
+    </label>
+    <label class="field">
+      <span>Password <small>(for aria2, the secret token)</small></span>
+      <input type="password" id="password" autocomplete="off">
+    </label>
+
+    <h2>New torrents</h2>
+    <label class="field">
+      <span>Category <small>(optional, qBittorrent only)</small></span>
+      <input type="text" id="category">
+    </label>
+    <label class="field">
+      <span>Tags <small>(optional, comma separated; labels in other clients)</small></span>
+      <input type="text" id="tags">
+    </label>
+    <label class="field">
+      <span>Save path <small>(a path on the client's machine; filled with the client's default if left empty)</small></span>
+      <input type="text" id="savePath">
+    </label>
+    <label class="check">
+      <input type="checkbox" id="askSavePath">
+      Ask where to save each torrent
+      <br><small>Opens a small window to pick the folder; the save path above is pre-filled.</small>
+    </label>
+    <label class="field">
+      <span>Recent folders shown in that window <small>(0 hides the list)</small></span>
+      <input type="number" id="recentPathsCount" min="0" max="50" step="1" required>
+    </label>
+    <label class="check">
+      <input type="checkbox" id="startPaused"> Add torrents paused
+    </label>
+
+    <h2>Behaviour</h2>
+    <label class="check">
+      <input type="checkbox" id="interceptClicks">
+      Send magnet links and torrent downloads to the client when clicked
+      <br><small>When off, use the context menu entry instead.</small>
+    </label>
+
+    <label class="check">
+      <input type="checkbox" id="showContextMenu">
+      Show the "Send to …" entry in the link context menu
+    </label>
+
+    <div class="actions">
+      <button type="submit">Save &amp; test connection</button>
+    </div>
+    <div id="status"></div>
+  </form>
+
+  <script src="common.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

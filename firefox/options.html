@@ -17,6 +17,7 @@
     input[type=number] { width: 90px; box-sizing: border-box; padding: 5px 7px; }
     label.check { display: block; margin-bottom: 8px; }
     small { opacity: .7; }
+    label.field input + small { display: block; margin-top: 4px; }
     .actions { margin-top: 16px; display: flex; gap: 8px; align-items: center; }
     #status { margin-top: 10px; min-height: 1.3em; }
     #status.ok { color: #2a8a3e; }
@@ -27,15 +28,16 @@
   <form id="form">
     <h2>Server</h2>
     <label class="field">
-      <span>qBittorrent or Transmission address <small>(the client is detected automatically)</small></span>
+      <span>Torrent client address <small>(the client is detected automatically)</small></span>
       <input type="url" id="serverUrl" placeholder="http://localhost:8080" required>
+      <small>qBittorrent, Transmission, Deluge, rTorrent / ruTorrent, Flood, aria2, µTorrent, Synology Download Station</small>
     </label>
     <label class="field">
-      <span>Username</span>
+      <span>Username <small>(not used by Deluge and aria2)</small></span>
       <input type="text" id="username" autocomplete="off">
     </label>
     <label class="field">
-      <span>Password</span>
+      <span>Password <small>(for aria2, the secret token)</small></span>
       <input type="password" id="password" autocomplete="off">
     </label>
 
@@ -45,7 +47,7 @@
       <input type="text" id="category">
     </label>
     <label class="field">
-      <span>Tags <small>(optional, comma separated; become labels in Transmission)</small></span>
+      <span>Tags <small>(optional, comma separated; labels in other clients)</small></span>
       <input type="text" id="tags">
     </label>
     <label class="field">
