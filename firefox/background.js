@@ -64,7 +64,9 @@ function installHeaderRewrite(serverUrl) {
 
   browser.webRequest.onBeforeSendHeaders.addListener(
     headerListener,
-    { urls: [`${server.protocol}//${server.hostname}/*`] },
+    // Only fetches: a tab opened from the toolbar button also has this extension
+    // as its origin, and would be cancelled for not carrying the mark.
+    { urls: [`${server.protocol}//${server.hostname}/*`], types: ["xmlhttprequest"] },
     ["blocking", "requestHeaders"]
   );
 }

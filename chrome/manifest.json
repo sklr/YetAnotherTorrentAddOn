@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "YetAnotherTorrentAddOn",
   "version": "1.0.0",
-  "description": "Send magnet links and .torrent files to qBittorrent, Transmission, Deluge, rTorrent, Flood, aria2 and other torrent clients.",
+  "description": "Send magnet links and .torrent files to qBittorrent, Transmission and 6 other torrent clients.",
   "minimum_chrome_version": "120",
   "icons": {
     "16": "icons/icon-16.png",
